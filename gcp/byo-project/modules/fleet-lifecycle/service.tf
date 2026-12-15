@@ -107,7 +107,10 @@ resource "google_cloud_run_v2_service" "fleet" {
           cpu    = var.cpu
           memory = var.memory
         }
-        cpu_idle          = true
+        # CPU must remain allocated outside of request processing so Fleet's
+        # background cron goroutines (e.g. apple_mdm_dep_profile_assigner) can
+        # run reliably. See fleetdm/fleet-terraform#242 and fleetdm/fleet#46235.
+        cpu_idle          = false
         startup_cpu_boost = false
       }
 

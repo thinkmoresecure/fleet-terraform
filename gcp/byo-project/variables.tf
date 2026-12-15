@@ -40,6 +40,12 @@ variable "dns_record_name" {
   type        = string
 }
 
+variable "security_policy" {
+  description = "Self-link/ID of a Cloud Armor security policy to attach to the global LB backend service. Null leaves the backend unprotected by Cloud Armor."
+  type        = string
+  default     = null
+}
+
 variable "dns_config" {
   description = "DNS configuration. Set enable=false when using external DNS providers or when Cloud DNS is unavailable."
   type = object({
@@ -77,6 +83,17 @@ variable "database_config" {
     deletion_protection = bool
     database_version    = string
     tier                = string
+    # Optional declarative automated-backup / PITR settings, passed straight
+    # through to the sql-db mysql module. Omit to keep the module's defaults.
+    backup_configuration = optional(object({
+      enabled                        = optional(bool)
+      binary_log_enabled             = optional(bool)
+      start_time                     = optional(string)
+      location                       = optional(string)
+      transaction_log_retention_days = optional(string)
+      retained_backups               = optional(number)
+      retention_unit                 = optional(string)
+    }), {})
   })
   default = {
     name                = "fleet-mysql"
