@@ -12,7 +12,11 @@ locals {
       version = "latest"
     },
     FLEET_SERVER_PRIVATE_KEY = {
-      secret  = google_secret_manager_secret.private_key.secret_id
+      secret  = local.fleet_private_key_secret_name
+      version = "latest"
+    },
+    FLEET_S3_SOFTWARE_INSTALLERS_SECRET_ACCESS_KEY = {
+      secret  = google_secret_manager_secret.hmac_secret.secret_id
       version = "latest"
     }
   })
@@ -25,263 +29,118 @@ locals {
     FLEET_MYSQL_DATABASE   = var.database_config.database_name
     FLEET_REDIS_ADDRESS    = "${module.memstore.host}:${module.memstore.port}"
     FLEET_REDIS_USE_TLS    = "false"
-    #FLEET_UPGRADES_ALLOW_MISSING_MIGRATIONS          = "1"
+    # FLEET_UPGRADES_ALLOW_MISSING_MIGRATIONS          = "1"
     FLEET_LOGGING_JSON                               = "true"
     FLEET_LOGGING_DEBUG                              = var.fleet_config.debug_logging
     FLEET_SERVER_TLS                                 = "false"
     FLEET_S3_SOFTWARE_INSTALLERS_BUCKET              = google_storage_bucket.software_installers.id
     FLEET_S3_SOFTWARE_INSTALLERS_ACCESS_KEY_ID       = google_storage_hmac_key.key.access_id
-    FLEET_S3_SOFTWARE_INSTALLERS_SECRET_ACCESS_KEY   = google_storage_hmac_key.key.secret
     FLEET_S3_SOFTWARE_INSTALLERS_ENDPOINT_URL        = "https://storage.googleapis.com"
     FLEET_S3_SOFTWARE_INSTALLERS_FORCE_S3_PATH_STYLE = "true"
     FLEET_S3_SOFTWARE_INSTALLERS_REGION              = var.region
   })
 
+  # Literal: the lifecycle module's stop/restore REST calls address the
+  # service by name before the service resource is applied.
+  fleet_service_name = "fleet-api"
+
   fleet_vpc_network_id = module.vpc.network_id
-  # Use the direct construction for the subnet ID key as discussed
-  fleet_vpc_subnet_id = "fleet-subnet"
+  # Use the subnet name from vpc_config variable
+  fleet_vpc_subnet_id = var.vpc_config.subnets[0].subnet_name
 }
 
-module "fleet-service" {
-  source  = "GoogleCloudPlatform/cloud-run/google//modules/v2"
-  version = "0.17.2"
-
-  # Wait for database migrations to complete before deploying the new API
-  # revision. Without this, the API service and migration job update in
-  # parallel — the new image tries to start before migrations finish,
-  # fails health checks, and Cloud Run rolls back.
-  #
-  # terracurl_request.exec only *triggers* the migration job (fire-and-forget
-  # `:run`), so it alone does not prevent the race. null_resource.migration_wait
-  # (gated by fleet_config.exec_migration_wait) blocks until the migration job
-  # execution actually *completes*; depending on it here gates the API rollout on
-  # real migration completion. When exec_migration_wait is false it has count=0,
-  # so this is an empty dependency and behaviour is unchanged.
-  depends_on = [terracurl_request.exec, null_resource.migration_wait]
-
-  service_name                  = "fleet-api"
-  project_id                    = var.project_id
-  location                      = var.region
-  create_service_account        = false
-  service_account               = google_service_account.fleet_run_sa.email
-  enable_prometheus_sidecar     = false
-  cloud_run_deletion_protection = false
-
-  vpc_access = {
-    network_interfaces = {
-      network    = local.fleet_vpc_network_id
-      subnetwork = local.fleet_vpc_subnet_id
-    }
-    egress = "ALL_TRAFFIC"
-  }
-  ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
-  timeout = "300s"
-
-  service_scaling = {
-    min_instance_count = var.fleet_config.min_instance_count
-  }
-
-  template_scaling = {
-    min_instance_count = 0 # Google suggests using service-level minimum instance count
-    max_instance_count = var.fleet_config.max_instance_count
-  }
-
-  containers = [
-    {
-      container_image = local.fleet_image_tag
-      ports = {
-        name           = var.fleet_config.use_h2c ? "h2c" : "http1"
-        container_port = 8080
-      }
-      # container_command = ["/bin/sh"]
-      # container_args = [
-      #   "-c",
-      #   "fleet prepare --no-prompt=true db; exec fleet serve"
-      # ]
-
-      startup_probe = {
-        initial_delay_seconds = 30
-        timeout_seconds       = 2
-        period_seconds        = 60
-        failure_threshold     = 3
-
-        tcp_socket = {
-          port = 8080
-        }
-      }
-
-      liveness_probe = {
-        initial_delay_seconds = 30
-        timeout_seconds       = 2
-        failure_threshold     = 3
-        period_seconds        = 60
-        http_get = {
-          path         = "/healthz"
-          http_headers = []
-        }
-      }
-
-      resources = {
-        limits = local.fleet_resources_limits
-        # CPU must remain allocated outside of request processing so Fleet's
-        # background cron goroutines (e.g. apple_mdm_dep_profile_assigner) can
-        # run reliably. Without this, the throttled CPU between requests
-        # cancels in-flight cron work mid-tick, which can silently drop DEP
-        # device events. See fleetdm/fleet-terraform#242 and fleetdm/fleet#46235.
-        cpu_idle = false
-      }
-
-      env_vars        = local.fleet_env_vars
-      env_secret_vars = local.fleet_secrets_env_vars
-    }
-  ]
+# The database and user created by the sql-db module are not module outputs.
+# This ordering-only node waits for the whole module (instance, database,
+# user) and is fed into the lifecycle prerequisites, so the migration job and
+# the service never run before them. It never triggers a migration.
+resource "terraform_data" "fleet_database_ready" {
+  depends_on = [module.mysql]
 }
 
-# --- Cloud Run Job (Migrations) ---
-resource "google_cloud_run_v2_job" "fleet_migration_job" {
+# --- Fleet service + provider-only migration lifecycle ---
+# Adopts main's module.fleet-service in place, declares scaling_mode directly,
+# and replaces the fixed-name google_cloud_run_v2_job.fleet_migration_job and
+# terracurl_request.exec trigger. See modules/fleet-lifecycle.
+# Apply path: providers only.
+module "fleet_lifecycle" {
+  source = "./modules/fleet-lifecycle"
 
-  name     = "fleet-migration"
-  location = var.region
-  project  = var.project_id
+  project_id   = var.project_id
+  region       = var.region
+  service_name = local.fleet_service_name
 
-  template {
-    template {                                                    # Double template for jobs
-      service_account = google_service_account.fleet_run_sa.email # Defined in iam.tf
+  # The image tag is not secret; fleet_config is marked sensitive as a whole.
+  image                 = nonsensitive(local.fleet_image_tag)
+  service_account_email = google_service_account.fleet_run_sa.email
+  encryption_key        = local.cmek_cloud_run_key_id
+  vpc_network           = local.fleet_vpc_network_id
+  vpc_subnetwork        = local.fleet_vpc_subnet_id
+  ingress               = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  request_timeout       = "300s"
+  use_h2c               = nonsensitive(var.fleet_config.use_h2c)
+  cpu                   = local.fleet_resources_limits.cpu
+  memory                = local.fleet_resources_limits.memory
+  env                   = local.fleet_env_vars
+  secret_env            = local.fleet_secrets_env_vars
+  min_instance_count    = var.fleet_config.min_instance_count
+  max_instance_count    = var.fleet_config.max_instance_count
 
-      # Define vpc_access block directly
-      vpc_access {
-        network_interfaces {
-          network    = local.fleet_vpc_network_id
-          subnetwork = local.fleet_vpc_subnet_id
-        }
-        egress = "ALL_TRAFFIC"
-      }
+  # Opt-in disk-backed /tmp (off unless enable = true; 10 GiB when enabled).
+  # Kept out of the sensitive fleet_config and out of the migration identity.
+  tmp_volume_config = var.tmp_volume_config
 
-      timeout = "3600s"
-
-      containers {
-        image = local.fleet_image_tag
-        # Define resources block directly
-        resources {
-          limits = local.fleet_resources_limits
-        }
-
-        dynamic "env" {
-          for_each = local.fleet_env_vars
-          content {
-            name  = env.key
-            value = env.value
-          }
-        }
-        dynamic "env" {
-          for_each = local.fleet_secrets_env_vars
-          content {
-            name = env.key
-            value_source {
-              secret_key_ref {
-                secret  = env.value.secret
-                version = env.value.version
-              }
-            }
-          }
-        }
-
-        command = ["fleet"]
-        args    = ["prepare", "db", "--no-prompt=true"]
-      }
-    }
+  migration_enabled = nonsensitive(var.fleet_config.exec_migration)
+  # connection_name is computed-only: planned unknown on (same-name)
+  # replacement => new migration identity.
+  database_identity = {
+    sql_connection_name = module.mysql.instance_connection_name
+    database_name       = var.database_config.database_name
   }
 
-  depends_on = [
-    google_service_account.fleet_run_sa,
-    google_secret_manager_secret_version.database_password,
-  ]
+  # Ordering only: database, secrets/IAM and CMEK readiness.
+  prerequisites = concat(
+    [
+      google_service_account.fleet_run_sa.id,
+      google_secret_manager_secret_version.database_password.id,
+      google_secret_manager_secret_version.hmac_secret.id,
+      google_secret_manager_secret_iam_member.fleet_run_sa_db_secret_access.etag,
+      google_secret_manager_secret_iam_member.fleet_run_sa_hmac_secret_access.etag,
+      google_secret_manager_secret_iam_member.fleet_run_sa_private_key_secret_access.etag,
+      terraform_data.fleet_database_ready.id,
+    ],
+    google_secret_manager_secret_version.private_key[*].id,
+    google_kms_crypto_key_iam_member.cloud_run_cmek[*].etag,
+    time_sleep.cmek_iam_propagation[*].id,
+  )
 }
 
-data "google_client_config" "default" {}
+# Single service owner: adopt the module's service in place (no destroy /
+# recreate). Same resource type and provider (google-beta).
+moved {
+  from = module.fleet-service.google_cloud_run_v2_service.main
+  to   = module.fleet_lifecycle.google_cloud_run_v2_service.fleet
+}
 
-resource "terracurl_request" "exec" {
-  count  = var.fleet_config.exec_migration ? 1 : 0
-  name   = "exec-job"
-  url    = "https://run.googleapis.com/v2/${google_cloud_run_v2_job.fleet_migration_job.id}:run"
-  method = "POST"
-  headers = {
-    Authorization = "Bearer ${data.google_client_config.default.access_token}"
-    Content-Type  = "application/json",
-  }
-  response_codes = [200]
-  // no-op destroy
-  // we don't use terracurl_request data source as that will result in
-  // repeated job runs on every refresh
-  destroy_url            = "https://run.googleapis.com/v2/${google_cloud_run_v2_job.fleet_migration_job.id}"
-  destroy_method         = "GET"
-  destroy_response_codes = [200]
-  destroy_headers = {
-    Authorization = "Bearer ${data.google_client_config.default.access_token}"
-    Content-Type  = "application/json",
+# Main's fixed-name `fleet-migration` job is forgotten, not
+# destroyed: deleting a job whose execution might still be running is not
+# something an apply should do implicitly. Delete `fleet-migration` by hand
+# after review.
+removed {
+  from = google_cloud_run_v2_job.fleet_migration_job
+
+  lifecycle {
+    destroy = false
   }
 }
 
-# Wait for the migration Cloud Run Job execution to actually COMPLETE (not just
-# be triggered) before the new Fleet API revision deploys.
-#
-# terracurl_request.exec POSTs the job ":run" endpoint, which returns a
-# long-running Operation immediately (fire-and-forget). So the fleet-service's
-# `depends_on = [terracurl_request.exec]` only guarantees migrations were
-# *started*, not *finished*. On a Fleet version bump the new API image then boots
-# before migrations complete and exits(1) on pending migrations, failing its
-# startup probe while traffic stays on the old revision — a stuck upgrade
-# (thinkmoresecure/it#265).
-#
-# This resource polls the Operation returned by ":run" until it reports done,
-# gating the API rollout on real migration completion. Opt-in via
-# fleet_config.exec_migration_wait (default false) since it shells out to
-# curl + python3 in the apply runtime.
-resource "null_resource" "migration_wait" {
-  count = var.fleet_config.exec_migration && var.fleet_config.exec_migration_wait ? 1 : 0
+# Main's terracurl_request.exec started that job asynchronously with a
+# plan-time OAuth token and without stopping Fleet. Forget it without
+# executing a destroy action.
+removed {
+  from = terracurl_request.exec
 
-  depends_on = [terracurl_request.exec]
-
-  # terracurl_request.exec re-runs every apply (its bearer token changes), so
-  # re-run this guard every apply to wait on the freshly-launched execution.
-  triggers = {
-    always_run = timestamp()
-  }
-
-  provisioner "local-exec" {
-    interpreter = ["/bin/bash", "-c"]
-    environment = {
-      OP_RESPONSE = try(terracurl_request.exec[0].response, "")
-      TOKEN       = data.google_client_config.default.access_token
-    }
-    command = <<-EOT
-      set -euo pipefail
-      op=$(printf '%s' "$${OP_RESPONSE:-}" | python3 -c "import sys,json; n=json.load(sys.stdin).get('name'); print(n if isinstance(n, str) and n else '')" 2>/dev/null || true)
-      if [ -z "$${op:-}" ]; then
-        # Fail closed: this guard only exists when exec_migration_wait is
-        # explicitly enabled, so an empty/malformed/name-less migration response
-        # means we CANNOT confirm completion. Halt rather than let the API
-        # revision roll out ungated (which would recreate thinkmoresecure/it#265).
-        echo "migration_wait: ERROR: no operation name in migration response; cannot confirm migration completion. Response was: $${OP_RESPONSE:-<empty>}" >&2
-        exit 1
-      fi
-      echo "migration_wait: waiting for migration operation $${op} to complete"
-      for i in $(seq 1 180); do
-        body=$(curl -sf -H "Authorization: Bearer $${TOKEN}" "https://run.googleapis.com/v2/$${op}" || true)
-        state=$(printf '%s' "$${body:-}" | python3 -c "import sys,json; d=json.load(sys.stdin); print('done' if d.get('done') and not d.get('error') else ('error' if d.get('error') else 'pending'))" 2>/dev/null || echo pending)
-        if [ "$${state}" = "done" ]; then
-          echo "migration_wait: migration completed successfully"
-          exit 0
-        fi
-        if [ "$${state}" = "error" ]; then
-          echo "migration_wait: migration FAILED: $${body}"
-          exit 1
-        fi
-        sleep 5
-      done
-      echo "migration_wait: timed out after ~15m waiting for migration to complete"
-      exit 1
-    EOT
+  lifecycle {
+    destroy = false
   }
 }
 
@@ -289,21 +148,20 @@ resource "google_compute_region_network_endpoint_group" "neg" {
   name                  = "${var.prefix}-neg"
   region                = var.region
   project               = var.project_id
-  network_endpoint_type = "SERVERLESS" # This type works for Cloud Run v2 services
+  network_endpoint_type = "SERVERLESS"
+  # Literal service name, not module.fleet_lifecycle.service_name: the load
+  # balancer's create_before_destroy resources would otherwise propagate
+  # create_before_destroy through this NEG to the service and the migration
+  # job, and a same-name job re-create would then conflict (409).
   cloud_run {
-    service = module.fleet-service.service_name
+    service = local.fleet_service_name
   }
-  depends_on = [module.fleet-service]
-}
-
-data "google_project" "project" {
-  project_id = var.project_id
 }
 
 resource "google_cloud_run_v2_service_iam_member" "allow_lb_invoker" {
   project  = var.project_id
-  location = module.fleet-service.location
-  name     = module.fleet-service.service_name
+  location = module.fleet_lifecycle.service_location
+  name     = module.fleet_lifecycle.service_name
   role     = "roles/run.invoker"
   member   = "allUsers"
 }

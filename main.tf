@@ -173,6 +173,20 @@ module "vpc" {
   default_network_acl_egress  = var.vpc.default_network_acl_egress
 }
 
+# Without this, S3 traffic from the private subnets (software installers,
+# carves, ECR image layers) is billed as NAT gateway data processing.
+resource "aws_vpc_endpoint" "s3" {
+  count             = var.vpc.enable_s3_gateway_endpoint == true ? 1 : 0
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${data.aws_region.current.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = module.vpc.private_route_table_ids
+
+  tags = {
+    Name = "${var.vpc.name}-s3"
+  }
+}
+
 module "byo-vpc" {
   source          = "./byo-vpc"
   kms_base_policy = var.kms_base_policy
@@ -189,12 +203,16 @@ module "byo-vpc" {
     })
   }
   active_rds_config_name = var.active_rds_config_name
-  redis_config = merge(var.redis_config, {
-    subnets                       = module.vpc.elasticache_subnets
-    allowed_cidrs                 = module.vpc.private_subnets_cidr_blocks
-    elasticache_subnet_group_name = module.vpc.elasticache_subnet_group_name
-    availability_zones            = var.vpc.azs
-  })
+  redis_configs = {
+    for config_name, config in(var.redis_configs != null ? var.redis_configs : { current = var.redis_config }) :
+    config_name => merge(config, {
+      subnets                       = module.vpc.elasticache_subnets
+      allowed_cidrs                 = module.vpc.private_subnets_cidr_blocks
+      elasticache_subnet_group_name = module.vpc.elasticache_subnet_group_name
+      availability_zones            = var.vpc.azs
+    })
+  }
+  active_redis_config_name = var.active_redis_config_name
   alb_config = merge(var.alb_config, {
     subnets         = module.vpc.public_subnets
     certificate_arn = var.certificate_arn
